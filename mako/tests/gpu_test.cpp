@@ -131,6 +131,45 @@ int main(int argc,char** argv) {
             for(size_t i=0;i<w*h;++i)for(int c=0;c<3;++c)
                 maxError=std::max(maxError,std::abs(staging.data[(pass+2)*bytes+i*4+c]/255.f-expected[c]));
         }
+
+        std::cerr << "ODIN_BLEND: max_error=" << maxError
+                  << " error_8bit=" << maxError * 255.0f
+                  << " allowed_8bit=1.1"
+                  << " learned_difference=" << learnedDifference
+                  << '\n';
+
+        for(int pass=0;pass<3;++pass) {
+            const auto expected=cpuBlend(
+                model,
+                {230/255.f,20/255.f,50/255.f},
+                {10/255.f,190/255.f,210/255.f},
+                times[pass]);
+
+            const auto* actual=staging.data+(pass+2)*bytes;
+
+            std::cerr << "ODIN_BLEND: time=" << times[pass]
+                      << " expected_RGB="
+                      << expected[0]*255 << ","
+                      << expected[1]*255 << ","
+                      << expected[2]*255
+                      << " actual_RGBA="
+                      << int(actual[0]) << ","
+                      << int(actual[1]) << ","
+                      << int(actual[2]) << ","
+                      << int(actual[3]) << '\n';
+
+            for(int c=0;c<3;++c) {
+                int lo=255, hi=0;
+                for(size_t i=0;i<w*h;++i) {
+                    int value=actual[i*4+c];
+                    lo=std::min(lo,value);
+                    hi=std::max(hi,value);
+                }
+                std::cerr << "ODIN_BLEND: channel=" << c
+                          << " min=" << lo
+                          << " max=" << hi << '\n';
+            }
+        }
         require(maxError<=1.1f/255,"released GPU blend disagrees with independent CPU reference");
         require(learnedDifference>0.001f,"test must distinguish learned synthesis from linear crossfade");
         std::cout<<"Learned blend CPU/GPU maximum error: "<<maxError<<"; difference from crossfade: "<<learnedDifference<<'\n';
