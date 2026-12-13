@@ -547,6 +547,13 @@ Completion Runtime::run(uint32_t current, bool hasPrevious, std::span<const floa
         const float* g=static_cast<const float*>(mapped);
         const size_t n=size_t(r.gw)*r.gh;
 
+        // ODIN_EXPECTED_MOTION
+        const char* ex=std::getenv("ODIN_TEST_DX");
+        const char* ey=std::getenv("ODIN_TEST_DY");
+
+        const float expectedX=ex ? std::strtof(ex,nullptr) : 8.f;
+        const float expectedY=ey ? std::strtof(ey,nullptr) : 0.f;
+
         double sx=0,sy=0,se=0;
         size_t count=0,correct=0,invalid=0;
 
@@ -568,15 +575,15 @@ Completion Runtime::run(uint32_t current, bool hasPrevious, std::span<const floa
 
             sx+=dx;
             sy+=dy;
-            se+=(dx-8)*(dx-8)+dy*dy;
+            se+=(dx-expectedX)*(dx-expectedX)+(dy-expectedY)*(dy-expectedY);
 
             minx=std::min(minx,dx);
             maxx=std::max(maxx,dx);
             miny=std::min(miny,dy);
             maxy=std::max(maxy,dy);
 
-            if(std::abs(dx-8)<=1 &&
-               std::abs(dy)<=1)
+            if(std::abs(dx-expectedX)<=1 &&
+               std::abs(dy-expectedY)<=1)
                 ++correct;
 
             ++count;
@@ -586,6 +593,8 @@ Completion Runtime::run(uint32_t current, bool hasPrevious, std::span<const floa
             std::cerr<<"ODIN_GUIDE"
                 <<" grid="<<r.gw<<"x"<<r.gh
                 <<" time="<<times.back()
+                <<" expected_x="<<expectedX
+                <<" expected_y="<<expectedY
                 <<" dx_mean="<<sx/count
                 <<" dy_mean="<<sy/count
                 <<" dx_min="<<minx
