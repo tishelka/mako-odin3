@@ -1,0 +1,152 @@
+diff --git a/engine/mako-render/src/swapchain/present/generated_frames.cpp b/engine/mako-render/src/swapchain/present/generated_frames.cpp
+index 3253dd4..0ad64fb 100644
+--- a/engine/mako-render/src/swapchain/present/generated_frames.cpp
++++ b/engine/mako-render/src/swapchain/present/generated_frames.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include "mako-common/vulkan/external_image.hpp"
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
+ 
+ #include "swapchain/swapchain.hpp"
+@@ -452,6 +454,14 @@ VkResult Swapchain::presentGeneratedFrames(
+                 destinationImage.getExtent(),
+                 postBarriers
+             );
++
++            if (std::getenv("ODIN_LAYER_EXPERIMENT"))
++                vk::releaseExternalImage(
++                    invocation.vk, commandBuffer.handle(),
++                    destinationImage.handle(),
++                    VK_ACCESS_TRANSFER_READ_BIT,
++                    VK_PIPELINE_STAGE_TRANSFER_BIT,
++                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+         }
+ 
+         const std::array waitSemaphores{
+diff --git a/engine/mako-render/src/swapchain/present/real_frames.cpp b/engine/mako-render/src/swapchain/present/real_frames.cpp
+index c30707c..da41331 100644
+--- a/engine/mako-render/src/swapchain/present/real_frames.cpp
++++ b/engine/mako-render/src/swapchain/present/real_frames.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include "mako-common/vulkan/external_image.hpp"
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
+ 
+ #include "swapchain/swapchain.hpp"
+@@ -297,6 +299,9 @@ void Swapchain::submitSourceCopy(const PresentInvocation& invocation,
+         return;
+     }
+ 
++    const bool odin =
++        std::getenv("ODIN_LAYER_EXPERIMENT") != nullptr;
++
+     const auto& commandBuffer = *this->renderCommandBuffer;
+     const std::array preBarriers{
+         barrierHelper(swapchainImage,
+@@ -308,7 +313,8 @@ void Swapchain::submitSourceCopy(const PresentInvocation& invocation,
+         barrierHelper(sourceImage.handle(),
+             VK_ACCESS_NONE,
+             VK_ACCESS_TRANSFER_WRITE_BIT,
+-            VK_IMAGE_LAYOUT_UNDEFINED,
++            odin ? VK_IMAGE_LAYOUT_GENERAL
++                 : VK_IMAGE_LAYOUT_UNDEFINED,
+             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+         ),
+     };
+@@ -323,6 +329,14 @@ void Swapchain::submitSourceCopy(const PresentInvocation& invocation,
+         ),
+     };
+     commandBuffer.begin(invocation.vk);
++
++    if (odin)
++        vk::acquireExternalImage(
++            invocation.vk, commandBuffer.handle(),
++            sourceImage.handle(),
++            VK_ACCESS_TRANSFER_WRITE_BIT,
++            VK_PIPELINE_STAGE_TRANSFER_BIT);
++
+     commandBuffer.blitImage(invocation.vk,
+         preBarriers,
+         {swapchainImage, sourceImage.handle()},
+diff --git a/engine/mako-render/src/swapchain/resources.cpp b/engine/mako-render/src/swapchain/resources.cpp
+index 6d1e572..670d723 100644
+--- a/engine/mako-render/src/swapchain/resources.cpp
++++ b/engine/mako-render/src/swapchain/resources.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include "mako-common/vulkan/external_image.hpp"
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
+ 
+ #include "swapchain/swapchain.hpp"
+@@ -161,6 +163,18 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
+     if (!pipeline.generationSupported)
+         throw ls::error("the colour pipeline does not support frame generation");
+ 
++    const bool odin =
++        std::getenv("ODIN_LAYER_EXPERIMENT") != nullptr;
++
++    if (odin &&
++        (resourceProfile.adaptive ||
++         resourceProfile.multiplier != 2 ||
++         resourceProfile.scaling_enabled ||
++         pipeline.encoding != backend::FrameEncoding::Sdr8 ||
++         pipeline.exchangeFormat != VK_FORMAT_R8G8B8A8_UNORM))
++        throw ls::error(
++            "Odin prototype requires SDR8, fixed 2x and scaling off");
++
+     auto& backendInstance = *this->instance;
+     const VkExtent2D extent = frameGenerationExtent(
+         this->spatialFramePipelinePlacement,
+@@ -182,6 +196,13 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
+             this->spatialScaler.has_value()
+         )
+     );
++    if (odin &&
++        (sourceImageUsage !=
++            (VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++             VK_IMAGE_USAGE_SAMPLED_BIT) ||
++         destinationFds.size() != 1))
++        throw ls::error("Odin incompatible external image usage");
++
+     for (int& fd : sourceFds) {
+         resources.sourceImages.emplace_back(vk,
+             extent, pipeline.exchangeFormat,
+@@ -191,10 +212,37 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
+     for (int& fd : destinationFds) {
+         resources.destinationImages.emplace_back(vk,
+             extent, pipeline.exchangeFormat,
+-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++            VK_IMAGE_USAGE_SAMPLED_BIT |
++            (odin ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
+             std::nullopt, &fd);
+     }
+ 
++    if (odin) {
++        const vk::CommandBuffer cmd{vk};
++        cmd.begin(vk);
++
++        for (const auto& image : resources.sourceImages)
++            vk::releaseExternalImage(
++                vk, cmd.handle(), image.handle(), 0,
++                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                VK_IMAGE_LAYOUT_UNDEFINED);
++
++        for (const auto& image : resources.destinationImages)
++            vk::releaseExternalImage(
++                vk, cmd.handle(), image.handle(), 0,
++                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                VK_IMAGE_LAYOUT_UNDEFINED);
++
++        cmd.end(vk);
++        cmd.submit(vk);
++
++        std::cerr << "ODIN_LAYER_RESOURCES_READY"
++                  << " width=" << extent.width
++                  << " height=" << extent.height
++                  << '\n';
++    }
++
+     int syncFd{-1};
+     ls::FileDescriptorScope syncScope{{&syncFd, 1}};
+     resources.syncSemaphore.emplace(vk, 0, std::nullopt, &syncFd);

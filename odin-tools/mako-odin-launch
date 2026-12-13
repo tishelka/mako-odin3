@@ -1,0 +1,46 @@
+#!/bin/bash
+set -e
+
+ROOT="$HOME/mako-odin-dev"
+
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json
+
+export VK_IMPLICIT_LAYER_PATH="$ROOT/odin-layer/implicit_layer.d"
+
+unset VK_ADD_IMPLICIT_LAYER_PATH
+unset VK_INSTANCE_LAYERS
+unset VK_LOADER_LAYERS_ENABLE
+unset DISABLE_MAKO
+
+export VK_LOADER_LAYERS_DISABLE='~implicit~'
+export VK_LOADER_LAYERS_ALLOW=VK_LAYER_MAKO_render
+
+export ENABLE_MAKO=1
+export MAKO_ENV=1
+export MAKO_GPU="Adreno (TM) 830"
+
+export MAKO_FG_HOST="$ROOT/runtime/odin-fg-host-native"
+
+export MAKO_FG_PACKAGE="$ROOT/mako-arm64/build/MAKO-Renderer-v5.0.0-linux-arm64/lib/mako-fg/model"
+
+export MAKO_FRAME_GENERATION_MODEL=mako-fg
+export MAKO_FRAME_GENERATION_PROVISIONED=1
+export MAKO_FRAME_GENERATION_ENABLED=1
+
+export MAKO_MULTIPLIER=2
+export MAKO_FG_MODE=balanced
+export MAKO_FLOW_SCALE=0.5
+export MAKO_BASE_FPS_CAP=30
+export MAKO_SCALING_ENABLED=0
+export MAKO_ADAPTIVE=0
+export MAKO_ULTRA_PERFORMANCE=0
+export MAKO_NO_FP16=0
+
+export ODIN_LAYER_EXPERIMENT=1
+export ODIN_ASYNC_SCHEDULE=1
+
+unset ODIN_BENCHMARK_ONLY
+unset ODIN_READBACK
+unset ODIN_TRACE_GUIDE
+
+exec "$@"

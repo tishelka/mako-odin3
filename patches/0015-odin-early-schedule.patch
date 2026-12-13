@@ -1,0 +1,33 @@
+--- a/mako/odin_host.cpp
++++ b/mako/odin_host.cpp
+@@ -768,6 +768,20 @@
+                         "Invalid interpolation time");
+             }
+ 
++
++            // ODIN_EARLY_ACK
++            const bool earlyAck =
++                std::getenv("ODIN_ASYNC_SCHEDULE") != nullptr;
++
++            if(earlyAck) {
++                sendReply(socket,Reply{});
++
++                if(batches<3)
++                    std::cerr<<"ODIN_EARLY_ACK"
++                             <<" timeline="<<value
++                             <<'\n';
++            }
++
+             waitTimeline(value);
+             submitTimeline(value,false);
+ 
+@@ -806,7 +820,8 @@
+                          <<" timeline="<<value-1
+                          <<'\n';
+ 
+-            sendReply(socket,Reply{});
++            if(!earlyAck)
++                sendReply(socket,Reply{});
+         }
+ 
+     } catch(const std::exception& e) {

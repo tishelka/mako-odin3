@@ -1,3 +1,11 @@
+
+#include <fcntl.h>
+#include <spawn.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <string>
+
+extern char** environ;
 #include <cmath>
 #include <cstdlib>
 #include <poll.h>
@@ -514,7 +522,13 @@ void importResources(Vulkan& vk,
                      Descriptors& fds,
                      const Model& model) {
 
-    if (!std::getenv("ODIN_BENCHMARK_ONLY"))
+    const bool layerMode =
+        std::getenv("ODIN_LAYER_EXPERIMENT") != nullptr;
+
+    if (layerMode && !std::getenv("ODIN_ASYNC_SCHEDULE"))
+        throw std::runtime_error("Odin Layer requires early Schedule ACK");
+
+    if (!layerMode && !std::getenv("ODIN_BENCHMARK_ONLY"))
         throw std::runtime_error(
             "Stage 3 is restricted to the CLI benchmark");
 
@@ -717,13 +731,16 @@ void importResources(Vulkan& vk,
              <<" outputs=1"
              <<'\n';
 
+    if(layerMode)
+        std::cerr<<"ODIN_LAYER_MODE: READY"<<'\n';
+
     sendReply(socket,opened);
 
     try {
         for(;;) {
             pollfd sockets[2]{
                 {socket,POLLIN,0},
-                {hostDescriptor,POLLIN,0}
+                {layerMode ? -1 : hostDescriptor,POLLIN,0}
             };
 
             int status;
@@ -760,6 +777,8 @@ void importResources(Vulkan& vk,
 
             generating=request.count==1;
 
+
+
             if(generating) {
                 float time=request.times[0];
 
@@ -768,13 +787,27 @@ void importResources(Vulkan& vk,
                         "Invalid interpolation time");
             }
 
+
+            // ODIN_EARLY_ACK
+            const bool earlyAck =
+                std::getenv("ODIN_ASYNC_SCHEDULE") != nullptr;
+
+            if(earlyAck) {
+                sendReply(socket,Reply{});
+
+                if(batches<3)
+                    std::cerr<<"ODIN_EARLY_ACK"
+                             <<" timeline="<<value
+                             <<'\n';
+            }
+
             waitTimeline(value);
             submitTimeline(value,false);
 
             std::span<const float> times{
                 request.times,request.count};
 
-            if(batches==0 && generating) {
+            if(batches==0 && generating && !layerMode) {
                 // Legacy CLI benchmark has both inputs ready.
                 runtime.run(0,false,{},-1,acquire,{});
                 runtime.run(1,true,times,-1,{},release);
@@ -806,7 +839,8 @@ void importResources(Vulkan& vk,
                          <<" timeline="<<value-1
                          <<'\n';
 
-            sendReply(socket,Reply{});
+            if(!earlyAck)
+                sendReply(socket,Reply{});
         }
 
     } catch(const std::exception& e) {
@@ -824,7 +858,173 @@ void importResources(Vulkan& vk,
 
 }
 
-void serve(Vulkan& vk,const Model& model) {
+
+// ODIN_CONTEXT_WORKER
+
+constexpr int workerFdBase=10;
+
+std::string encodeRequest(const Request& req) {
+    const char* hex="0123456789abcdef";
+
+    const auto* data=
+        reinterpret_cast<const unsigned char*>(&req);
+
+    std::string result;
+    result.reserve(sizeof(req)*2);
+
+    for(size_t i=0;i<sizeof(req);++i) {
+        result+=hex[data[i]>>4];
+        result+=hex[data[i]&15];
+    }
+
+    return result;
+}
+
+Request decodeRequest(std::string_view input) {
+    Request req{};
+
+    if(input.size()!=sizeof(req)*2)
+        throw std::runtime_error("Bad worker request size");
+
+    auto digit=[](char c)->unsigned {
+        if(c>='0' && c<='9') return c-'0';
+        if(c>='a' && c<='f') return c-'a'+10;
+        throw std::runtime_error("Bad worker request");
+    };
+
+    auto* data=
+        reinterpret_cast<unsigned char*>(&req);
+
+    for(size_t i=0;i<sizeof(req);++i)
+        data[i]=static_cast<unsigned char>(
+            (digit(input[2*i])<<4) |
+             digit(input[2*i+1]));
+
+    return req;
+}
+
+// Reap workers. Abnormal worker termination invalidates
+// the control connection rather than silently losing
+// an outstanding timeline signal.
+void reapWorkers(int) {
+    int saved=errno;
+    int status=0;
+    pid_t pid;
+
+    while((pid=waitpid(-1,&status,WNOHANG))>0) {
+        if(!WIFEXITED(status) || WEXITSTATUS(status)!=0)
+            _exit(1);
+    }
+
+    errno=saved;
+}
+
+void spawnWorker(const Request& req,
+                 Descriptors& fds,
+                 const char* package) {
+
+    if(req.count!=1 || fds.values.size()!=5)
+        throw std::runtime_error("Worker requires 2x SDR context");
+
+    Descriptors copies;
+
+    for(int fd:fds.values) {
+        int copy=fcntl(fd,F_DUPFD_CLOEXEC,64);
+
+        if(copy<0)
+            throw std::runtime_error("Worker FD duplication failed");
+
+        copies.values.push_back(copy);
+    }
+
+    posix_spawn_file_actions_t actions;
+
+    if(posix_spawn_file_actions_init(&actions)!=0)
+        throw std::runtime_error("Worker spawn init failed");
+
+    int rc=posix_spawn_file_actions_addclose(
+        &actions,hostDescriptor);
+
+    for(size_t i=0;i<copies.values.size() && rc==0;++i)
+        rc=posix_spawn_file_actions_adddup2(
+            &actions,copies.values[i],
+            workerFdBase+int(i));
+
+    std::string executable="/proc/self/exe";
+    std::string mode="--context-worker";
+    std::string modelPath=package;
+    std::string encoded=encodeRequest(req);
+
+    char* args[]={
+        executable.data(),
+        mode.data(),
+        modelPath.data(),
+        encoded.data(),
+        nullptr
+    };
+
+    pid_t worker{};
+
+    if(rc==0)
+        rc=posix_spawn(
+            &worker,executable.c_str(),
+            &actions,nullptr,args,environ);
+
+    posix_spawn_file_actions_destroy(&actions);
+
+    if(rc!=0)
+        throw std::runtime_error(
+            std::string("Worker spawn failed: ")+
+            std::strerror(rc));
+
+    std::cerr<<"ODIN_CONTEXT_WORKER_SPAWN"
+             <<" pid="<<worker
+             <<" width="<<req.width
+             <<" height="<<req.height
+             <<'\n';
+}
+
+int workerMain(const char* package,
+               std::string_view encoded) {
+
+    const Request req=decodeRequest(encoded);
+
+    if(req.count!=1)
+        throw std::runtime_error("Invalid worker output count");
+
+    Descriptors fds;
+
+    for(size_t i=0;i<size_t(req.count)+4;++i)
+        fds.values.push_back(workerFdBase+int(i));
+
+    try {
+        const auto model=readModel(package);
+
+        Vulkan vk;
+
+        std::cerr<<"ODIN_CONTEXT_WORKER_START"
+                 <<" pid="<<getpid()
+                 <<'\n';
+
+        importResources(vk,req,fds,model);
+
+        std::cerr<<"ODIN_CONTEXT_WORKER_EXIT"
+                 <<" pid="<<getpid()
+                 <<'\n';
+
+        return 0;
+
+    } catch(const std::exception& e) {
+        std::cerr<<"ODIN_WORKER_OPEN_FAILED: "
+                 <<e.what()<<'\n';
+
+        refuse(fds.values[0],e.what());
+
+        return 0;
+    }
+}
+
+void serve(Vulkan& vk,const Model& model,const char* package) {
     for (;;) {
         Request req{};
         Descriptors fds;
@@ -943,7 +1143,10 @@ void serve(Vulkan& vk,const Model& model) {
 
 
             try {
-                importResources(vk,req,fds,model);
+                if(std::getenv("ODIN_LAYER_EXPERIMENT"))
+                    spawnWorker(req,fds,package);
+                else
+                    importResources(vk,req,fds,model);
 
 
 
@@ -967,6 +1170,10 @@ void serve(Vulkan& vk,const Model& model) {
 
 int main(int argc, char** argv) {
     try {
+        if(argc==4 &&
+           std::string_view(argv[1])=="--context-worker")
+            return workerMain(argv[2],argv[3]);
+
         if (argc == 2 &&
             std::string_view(argv[1]) == "--probe") {
 
@@ -999,7 +1206,17 @@ int main(int argc, char** argv) {
                   << model.weights.size() << '\n';
 
         Vulkan vk;
-        serve(vk,model);
+        if(std::getenv("ODIN_LAYER_EXPERIMENT")) {
+            struct sigaction action{};
+            action.sa_handler=reapWorkers;
+            sigemptyset(&action.sa_mask);
+            action.sa_flags=SA_RESTART | SA_NOCLDSTOP;
+
+            if(sigaction(SIGCHLD,&action,nullptr)!=0)
+                throw std::runtime_error("Worker reaper failed");
+        }
+
+        serve(vk,model,argv[1]);
 
         return 0;
 

@@ -1,0 +1,36 @@
+--- a/engine/mako-cli/src/tools/benchmark.cpp
++++ b/engine/mako-cli/src/tools/benchmark.cpp
+@@ -433,6 +433,20 @@
+ 
+                     cmd.end(vk);
+ 
++
++                    if(expected[i]>=0) {
++                        const std::array<float,1> times{0.5f};
++
++                        std::cerr<<"ODIN_SEQUENCE_BEFORE_SOURCE"
++                                 <<" step="<<i+1
++                                 <<" timeline="<<value
++                                 <<'\n';
++
++                        mako.scheduleFrames(
++                            mako_ctx,times,
++                            std::chrono::milliseconds(33));
++                    }
++
+                     cmd.submit(
+                         vk,{},
+                         lastOutput?sync.handle():VK_NULL_HANDLE,
+@@ -454,11 +468,7 @@
+                         continue;
+                     }
+ 
+-                    const std::array<float,1> times{0.5f};
+-
+-                    mako.scheduleFrames(
+-                        mako_ctx,times,
+-                        std::chrono::milliseconds(33));
++
+ 
+                     if(!sync.wait(vk,value,2000000000ULL))
+                         throw ls::error("Sequence output timeout");

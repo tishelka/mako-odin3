@@ -1,0 +1,14 @@
+#!/bin/bash
+set -e
+
+unset ENABLE_MAKO
+unset VK_INSTANCE_LAYERS
+unset VK_LOADER_LAYERS_ENABLE
+unset VK_LOADER_LAYERS_ALLOW
+unset VK_IMPLICIT_LAYER_PATH
+unset VK_ADD_IMPLICIT_LAYER_PATH
+
+export DISABLE_MAKO=1
+export VK_LOADER_LAYERS_DISABLE='~implicit~'
+
+exec "$HOME/mako-odin-dev/bloodframe/build-odin/odin-fg-host" "$@"

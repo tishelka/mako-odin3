@@ -1,0 +1,38 @@
+--- a/mako/odin_host.cpp
++++ b/mako/odin_host.cpp
+@@ -514,7 +514,13 @@
+                      Descriptors& fds,
+                      const Model& model) {
+ 
+-    if (!std::getenv("ODIN_BENCHMARK_ONLY"))
++    const bool layerMode =
++        std::getenv("ODIN_LAYER_EXPERIMENT") != nullptr;
++
++    if (layerMode && !std::getenv("ODIN_ASYNC_SCHEDULE"))
++        throw std::runtime_error("Odin Layer requires early Schedule ACK");
++
++    if (!layerMode && !std::getenv("ODIN_BENCHMARK_ONLY"))
+         throw std::runtime_error(
+             "Stage 3 is restricted to the CLI benchmark");
+ 
+@@ -717,6 +723,9 @@
+              <<" outputs=1"
+              <<'\n';
+ 
++    if(layerMode)
++        std::cerr<<"ODIN_LAYER_MODE: READY"<<'\n';
++
+     sendReply(socket,opened);
+ 
+     try {
+@@ -759,6 +768,10 @@
+                     "Unsupported Schedule request");
+ 
+             generating=request.count==1;
++
++            if(layerMode && batches==0 && generating)
++                throw std::runtime_error(
++                    "Odin Layer requires initial history frame");
+ 
+             if(generating) {
+                 float time=request.times[0];
