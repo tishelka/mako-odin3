@@ -36,3 +36,14 @@ if(BLOODFRAME_MAKO_TESTS)
   target_link_libraries(mako-gpu-test PRIVATE bloodframe-mako)
   add_test(NAME mako-gpu COMMAND mako-gpu-test "${BLOODFRAME_MAKO_MODEL}")
 endif()
+
+# Odin native host
+if(BLOODFRAME_MAKO_TESTS AND ODIN_MAKO_PROTOCOL_DIR)
+  add_executable(odin-fg-host odin_host.cpp)
+
+  target_include_directories(odin-fg-host PRIVATE
+      "${ODIN_MAKO_PROTOCOL_DIR}")
+
+  target_link_libraries(odin-fg-host PRIVATE
+      bloodframe-mako)
+endif()

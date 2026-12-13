@@ -1,0 +1,321 @@
+--- a/mako/odin_host.cpp
++++ b/mako/odin_host.cpp
+@@ -1,3 +1,6 @@
++#include <cmath>
++#include <cstdlib>
++#include <poll.h>
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Odin 3 experimental native FG host.
+ 
+@@ -508,7 +511,17 @@
+ 
+ void importResources(Vulkan& vk,
+                      const Request& req,
+-                     Descriptors& fds) {
++                     Descriptors& fds,
++                     const Model& model) {
++
++    if (!std::getenv("ODIN_BENCHMARK_ONLY"))
++        throw std::runtime_error(
++            "Stage 3 is restricted to the CLI benchmark");
++
++    if (req.count != 1)
++        throw std::runtime_error(
++            "Stage 3 supports only 2x generation");
++
+ 
+     if(req.device<0 ||
+        size_t(req.device)>=vk.devices.size())
+@@ -533,7 +546,8 @@
+ 
+     constexpr VkImageUsageFlags outputUsage=
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+-        VK_IMAGE_USAGE_SAMPLED_BIT;
++        VK_IMAGE_USAGE_SAMPLED_BIT |
++        VK_IMAGE_USAGE_STORAGE_BIT;
+ 
+     a.load(gpu,req.width,req.height,
+            inputUsage,fds.values[1],"source-a");
+@@ -556,14 +570,244 @@
+         outputs.push_back(std::move(image));
+     }
+ 
+-    std::cerr<<"ODIN_STAGE2_OK"
+-             <<" sources=2"
+-             <<" outputs="<<outputs.size()
+-             <<" timeline=1"
++
++    Options options;
++    options.flow=req.flow;
++    options.half=req.half!=0;
++    options.performance=false;
++    options.overlayMask=true;
++    options.syncFd=false;
++
++    std::array<Frame,2> inputs{{
++        {a.image,a.view},
++        {b.image,b.view}
++    }};
++
++    std::array<Frame,1> frames{{
++        {outputs[0]->image,outputs[0]->view}
++    }};
++
++    Runtime runtime(
++        gpu.physical,gpu.device,gpu.queue,gpu.family,
++        model,req.width,req.height,inputs,frames,options);
++
++    if(runtime.halfPrecision()!=options.half)
++        throw std::runtime_error("Unexpected FP16 fallback");
++
++    const int socket=fds.values[0];
++
++    Reply opened{};
++    opened.first=std::max(2u,uint32_t(
++        std::ceil(double(req.width)*req.flow/8)));
++
++    opened.second=std::max(2u,uint32_t(
++        std::ceil(double(req.height)*req.flow/8)));
++
++    uint64_t value=1;
++    uint64_t batches=0;
++    uint32_t current=1;
++
++    // Wait for the producer's timeline with a bounded timeout.
++    auto waitTimeline=[&](uint64_t target) {
++        VkSemaphoreWaitInfo wi{
++            VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
++
++        wi.semaphoreCount=1;
++        wi.pSemaphores=&timeline.semaphore;
++        wi.pValues=&target;
++
++        check(vkWaitSemaphores(
++            gpu.device,&wi,1500000000ULL),
++            "ODIN timeline wait");
++    };
++
++    // Establish GPU-side semaphore dependencies.
++    auto submitTimeline=[&](uint64_t target,bool signal) {
++        VkTimelineSemaphoreSubmitInfo ti{
++            VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
++
++        VkSubmitInfo submit{
++            VK_STRUCTURE_TYPE_SUBMIT_INFO};
++
++        submit.pNext=&ti;
++
++        VkPipelineStageFlags stage=
++            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++
++        if(signal) {
++            ti.signalSemaphoreValueCount=1;
++            ti.pSignalSemaphoreValues=&target;
++
++            submit.signalSemaphoreCount=1;
++            submit.pSignalSemaphores=&timeline.semaphore;
++        } else {
++            ti.waitSemaphoreValueCount=1;
++            ti.pWaitSemaphoreValues=&target;
++
++            submit.waitSemaphoreCount=1;
++            submit.pWaitSemaphores=&timeline.semaphore;
++            submit.pWaitDstStageMask=&stage;
++        }
++
++        check(vkQueueSubmit(
++            gpu.queue,1,&submit,VK_NULL_HANDLE),
++            "ODIN timeline queue submit");
++    };
++
++    // GENERAL layout at the external ownership boundary.
++    auto transferOwnership=[&](VkCommandBuffer cmd,
++                               bool acquire) {
++        std::array<VkImageMemoryBarrier,3> barriers{};
++
++        std::array<VkImage,3> images{
++            a.image,b.image,outputs[0]->image};
++
++        for(size_t i=0;i<images.size();++i) {
++            auto& barrier=barriers[i];
++
++            barrier.sType=
++                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++
++            barrier.oldLayout=VK_IMAGE_LAYOUT_GENERAL;
++            barrier.newLayout=VK_IMAGE_LAYOUT_GENERAL;
++
++            VkAccessFlags access=i<2
++                ? VK_ACCESS_SHADER_READ_BIT
++                : VK_ACCESS_SHADER_WRITE_BIT;
++
++            barrier.srcAccessMask=acquire?0:access;
++            barrier.dstAccessMask=acquire?access:0;
++
++            barrier.srcQueueFamilyIndex=acquire
++                ? VK_QUEUE_FAMILY_EXTERNAL:gpu.family;
++
++            barrier.dstQueueFamilyIndex=acquire
++                ? gpu.family:VK_QUEUE_FAMILY_EXTERNAL;
++
++            barrier.image=images[i];
++            barrier.subresourceRange={
++                VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
++        }
++
++        vkCmdPipelineBarrier(cmd,
++            acquire?VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
++                   :VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++
++            acquire?VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
++                   :VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++
++            0,0,nullptr,0,nullptr,
++            uint32_t(barriers.size()),barriers.data());
++    };
++
++    auto acquire=[&](VkCommandBuffer cmd) {
++        transferOwnership(cmd,true);
++    };
++
++    auto release=[&](VkCommandBuffer cmd) {
++        transferOwnership(cmd,false);
++    };
++
++    std::cerr<<"ODIN_STAGE3_READY"
++             <<" grid="<<opened.first<<"x"<<opened.second
++             <<" fp16="<<runtime.halfPrecision()
++             <<" outputs=1"
+              <<'\n';
++
++    sendReply(socket,opened);
++
++    try {
++        for(;;) {
++            pollfd sockets[2]{
++                {socket,POLLIN,0},
++                {hostDescriptor,POLLIN,0}
++            };
++
++            int status;
++
++            do {
++                status=poll(sockets,2,-1);
++            } while(status<0 && errno==EINTR);
++
++            if(status<0)
++                throw std::runtime_error("Context poll failed");
++
++            if(sockets[1].revents)
++                _exit(0);
++
++            Request request{};
++            ssize_t n=recv(socket,&request,sizeof(request),0);
++
++            if(n==0) break;
++
++            if(n!=sizeof(request))
++                throw std::runtime_error("Invalid context request");
++
++            if(request.op==Ready) {
++                Reply ready{};
++                ready.first=1;
++                sendReply(socket,ready);
++                continue;
++            }
++
++            if(request.op!=Schedule || request.count!=1)
++                throw std::runtime_error(
++                    "Stage 3 supports one-output Schedule only");
++
++            float time=request.times[0];
++
++            if(!std::isfinite(time) || time<=0 || time>=1)
++                throw std::runtime_error(
++                    "Invalid interpolation time");
++
++            waitTimeline(value);
++            submitTimeline(value,false);
++
++            std::array<float,1> times{time};
++
++            if(batches==0) {
++                // CLI uploads both endpoints before its first batch.
++                // Prime source A before generating from source B.
++                runtime.run(0,false,{},-1,acquire,{});
++
++                runtime.run(1,true,times,-1,{},release);
++            } else {
++                runtime.run(current,true,times,-1,
++                            acquire,release);
++            }
++
++            submitTimeline(value+1,true);
++            waitTimeline(value+1);
++
++            value+=2;
++            current=1-current;
++            ++batches;
++
++            if(batches<=3 || batches%500==0)
++                std::cerr<<"ODIN_BATCH_OK"
++                         <<" count="<<batches
++                         <<" timeline="<<value-1
++                         <<'\n';
++
++            sendReply(socket,Reply{});
++        }
++
++    } catch(const std::exception& e) {
++        std::cerr<<"ODIN_SCHEDULE_FAILED: "
++                 <<e.what()<<std::endl;
++
++        // A broken timeline must not be reused.
++        _exit(1);
++    }
++
++    std::cerr<<"ODIN_CONTEXT_CLOSED"
++             <<" batches="<<batches
++             <<'\n';
++
++
+ }
+ 
+-void serve(Vulkan& vk) {
++void serve(Vulkan& vk,const Model& model) {
+     for (;;) {
+         Request req{};
+         Descriptors fds;
+@@ -620,7 +864,7 @@
+             reply.second = sizeof(Request);
+ 
+             std::snprintf(reply.text, sizeof(reply.text),
+-                "Odin FG / Bloodframe 1.24 (probe)");
++                "Odin FG / Bloodframe 1.24 (benchmark)");
+ 
+             std::cerr << "ODIN_HOST HELLO protocol="
+                       << hostProtocol
+@@ -682,11 +926,9 @@
+ 
+ 
+             try {
+-                importResources(vk,req,fds);
+-
+-                refuse(fds.values[0],
+-                    "ODIN_STAGE2_OK: resources imported; "
+-                    "rendering not enabled");
++                importResources(vk,req,fds,model);
++
++
+ 
+             } catch(const std::exception& e) {
+                 std::cerr<<"ODIN_IMPORT_FAILED: "
+@@ -740,7 +982,7 @@
+                   << model.weights.size() << '\n';
+ 
+         Vulkan vk;
+-        serve(vk);
++        serve(vk,model);
+ 
+         return 0;
+ 

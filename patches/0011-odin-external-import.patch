@@ -1,0 +1,364 @@
+--- a/mako/odin_host.cpp
++++ b/mako/odin_host.cpp
+@@ -232,6 +232,336 @@
+             if (fd >= 0) close(fd);
+     }
+ };
++
++
++// ODIN_EXTERNAL_IMPORT
++
++struct LogicalDevice {
++    VkPhysicalDevice physical{};
++    VkDevice device{};
++    VkQueue queue{};
++    uint32_t family{};
++
++    LogicalDevice(VkPhysicalDevice gpu, bool half)
++        : physical(gpu) {
++
++        uint32_t count=0;
++
++        vkGetPhysicalDeviceQueueFamilyProperties(
++            gpu,&count,nullptr);
++
++        std::vector<VkQueueFamilyProperties> queues(count);
++
++        vkGetPhysicalDeviceQueueFamilyProperties(
++            gpu,&count,queues.data());
++
++        bool found=false;
++
++        for(uint32_t i=0;i<count;++i) {
++            if(queues[i].queueCount &&
++               (queues[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
++                family=i;
++                found=true;
++                break;
++            }
++        }
++
++        if(!found)
++            throw std::runtime_error("No compute queue");
++
++        VkPhysicalDeviceVulkan12Features supported{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
++
++        VkPhysicalDeviceFeatures2 features{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
++
++        features.pNext=&supported;
++        vkGetPhysicalDeviceFeatures2(gpu,&features);
++
++        if(!supported.timelineSemaphore)
++            throw std::runtime_error("Timeline unsupported");
++
++        if(half && !supported.shaderFloat16)
++            throw std::runtime_error("FP16 unsupported");
++
++        VkPhysicalDeviceVulkan12Features enabled{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
++
++        enabled.timelineSemaphore=VK_TRUE;
++        enabled.shaderFloat16=half?VK_TRUE:VK_FALSE;
++
++        float priority=1.f;
++
++        VkDeviceQueueCreateInfo qi{
++            VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++
++        qi.queueFamilyIndex=family;
++        qi.queueCount=1;
++        qi.pQueuePriorities=&priority;
++
++        const char* extensions[]={
++            VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
++            VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME
++        };
++
++        VkDeviceCreateInfo ci{
++            VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++
++        ci.pNext=&enabled;
++        ci.queueCreateInfoCount=1;
++        ci.pQueueCreateInfos=&qi;
++        ci.enabledExtensionCount=2;
++        ci.ppEnabledExtensionNames=extensions;
++
++        check(vkCreateDevice(gpu,&ci,nullptr,&device),
++              "ODIN logical device");
++
++        volkLoadDevice(device);
++
++        vkGetDeviceQueue(device,family,0,&queue);
++
++        std::cerr<<"ODIN_DEVICE_OK"
++                 <<" queue_family="<<family
++                 <<" fp16="<<half
++                 <<'\n';
++    }
++
++    ~LogicalDevice() {
++        if(device)
++            vkDestroyDevice(device,nullptr);
++    }
++
++    LogicalDevice(const LogicalDevice&)=delete;
++    LogicalDevice& operator=(const LogicalDevice&)=delete;
++};
++
++struct ImportedImage {
++    VkDevice device{};
++    VkImage image{};
++    VkDeviceMemory memory{};
++    VkImageView view{};
++
++    explicit ImportedImage(VkDevice d):device(d) {}
++
++    ~ImportedImage() {
++        if(view) vkDestroyImageView(device,view,nullptr);
++        if(image) vkDestroyImage(device,image,nullptr);
++        if(memory) vkFreeMemory(device,memory,nullptr);
++    }
++
++    void load(LogicalDevice& gpu,
++              uint32_t width,uint32_t height,
++              VkImageUsageFlags usage,
++              int& fd,const char* label) {
++
++        VkExternalMemoryImageCreateInfo ext{
++            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
++
++        ext.handleTypes=
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++
++        VkImageCreateInfo ci{
++            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++
++        ci.pNext=&ext;
++        ci.imageType=VK_IMAGE_TYPE_2D;
++        ci.format=VK_FORMAT_R8G8B8A8_UNORM;
++        ci.extent={width,height,1};
++        ci.mipLevels=1;
++        ci.arrayLayers=1;
++        ci.samples=VK_SAMPLE_COUNT_1_BIT;
++        ci.tiling=VK_IMAGE_TILING_OPTIMAL;
++        ci.usage=usage;
++        ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
++        ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
++
++        check(vkCreateImage(device,&ci,nullptr,&image),
++              "ODIN external image");
++
++        VkMemoryRequirements req{};
++        vkGetImageMemoryRequirements(device,image,&req);
++
++        VkPhysicalDeviceMemoryProperties props{};
++        vkGetPhysicalDeviceMemoryProperties(
++            gpu.physical,&props);
++
++        uint32_t type=UINT32_MAX;
++
++        // Same device-local memory selection as MAKO 5.5.
++        for(uint32_t i=0;i<props.memoryTypeCount;++i) {
++            if((req.memoryTypeBits & (1u<<i)) &&
++               (props.memoryTypes[i].propertyFlags &
++                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
++                type=i;
++                break;
++            }
++        }
++
++        if(type==UINT32_MAX)
++            throw std::runtime_error("No external memory type");
++
++        VkMemoryDedicatedAllocateInfo dedicated{
++            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
++
++        dedicated.image=image;
++
++        VkImportMemoryFdInfoKHR import{
++            VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
++
++        import.pNext=&dedicated;
++        import.handleType=
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++        import.fd=fd;
++
++        VkMemoryAllocateInfo allocation{
++            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++
++        allocation.pNext=&import;
++        allocation.allocationSize=req.size;
++        allocation.memoryTypeIndex=type;
++
++        check(vkAllocateMemory(
++            device,&allocation,nullptr,&memory),
++            "ODIN import memory");
++
++        // Vulkan owns the FD after successful import.
++        fd=-1;
++
++        check(vkBindImageMemory(device,image,memory,0),
++              "ODIN bind external memory");
++
++        VkImageViewCreateInfo vi{
++            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++
++        vi.image=image;
++        vi.viewType=VK_IMAGE_VIEW_TYPE_2D;
++        vi.format=VK_FORMAT_R8G8B8A8_UNORM;
++        vi.subresourceRange={
++            VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
++
++        check(vkCreateImageView(
++            device,&vi,nullptr,&view),
++            "ODIN external image view");
++
++        std::cerr<<"ODIN_IMPORT_IMAGE_OK"
++                 <<" name="<<label
++                 <<" width="<<width
++                 <<" height="<<height
++                 <<" bytes="<<req.size
++                 <<" memory_type="<<type
++                 <<" usage="<<usage
++                 <<'\n';
++    }
++};
++
++struct ImportedTimeline {
++    VkDevice device{};
++    VkSemaphore semaphore{};
++
++    explicit ImportedTimeline(VkDevice d):device(d) {}
++
++    ~ImportedTimeline() {
++        if(semaphore)
++            vkDestroySemaphore(device,semaphore,nullptr);
++    }
++
++    void load(int& fd) {
++        VkSemaphoreTypeCreateInfo type{
++            VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
++
++        type.semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE;
++        type.initialValue=0;
++
++        VkSemaphoreCreateInfo ci{
++            VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++
++        ci.pNext=&type;
++
++        check(vkCreateSemaphore(
++            device,&ci,nullptr,&semaphore),
++            "ODIN timeline create");
++
++        VkImportSemaphoreFdInfoKHR import{
++            VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
++
++        import.semaphore=semaphore;
++        import.handleType=
++            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
++        import.fd=fd;
++
++        check(vkImportSemaphoreFdKHR(device,&import),
++              "ODIN timeline import");
++
++        fd=-1;
++
++        uint64_t value=0;
++
++        check(vkGetSemaphoreCounterValue(
++            device,semaphore,&value),
++            "ODIN timeline counter");
++
++        std::cerr<<"ODIN_IMPORT_TIMELINE_OK"
++                 <<" initial_value="<<value
++                 <<'\n';
++    }
++};
++
++void importResources(Vulkan& vk,
++                     const Request& req,
++                     Descriptors& fds) {
++
++    if(req.device<0 ||
++       size_t(req.device)>=vk.devices.size())
++        throw std::runtime_error("Invalid GPU index");
++
++    if(req.encoding!=0)
++        throw std::runtime_error("Odin FG supports SDR8 only");
++
++    if(!req.width || !req.height ||
++       req.width>8192 || req.height>8192 ||
++       uint64_t(req.width)*req.height>8294400)
++        throw std::runtime_error("Unsupported image geometry");
++
++    LogicalDevice gpu(
++        vk.devices[req.device],req.half!=0);
++
++    ImportedImage a(gpu.device),b(gpu.device);
++
++    constexpr VkImageUsageFlags inputUsage=
++        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++        VK_IMAGE_USAGE_SAMPLED_BIT;
++
++    constexpr VkImageUsageFlags outputUsage=
++        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++        VK_IMAGE_USAGE_SAMPLED_BIT;
++
++    a.load(gpu,req.width,req.height,
++           inputUsage,fds.values[1],"source-a");
++
++    b.load(gpu,req.width,req.height,
++           inputUsage,fds.values[2],"source-b");
++
++    ImportedTimeline timeline(gpu.device);
++    timeline.load(fds.values[3]);
++
++    std::vector<std::unique_ptr<ImportedImage>> outputs;
++
++    for(uint32_t i=0;i<req.count;++i) {
++        auto image=std::make_unique<ImportedImage>(
++            gpu.device);
++
++        image->load(gpu,req.width,req.height,
++                    outputUsage,fds.values[i+4],"output");
++
++        outputs.push_back(std::move(image));
++    }
++
++    std::cerr<<"ODIN_STAGE2_OK"
++             <<" sources=2"
++             <<" outputs="<<outputs.size()
++             <<" timeline=1"
++             <<'\n';
++}
+ 
+ void serve(Vulkan& vk) {
+     for (;;) {
+@@ -350,10 +680,20 @@
+                 break;
+             }
+ 
+-            // No fake success: never schedule GPU work yet.
+-            refuse(fds.values[0],
+-                "ODIN_STAGE1_OK: external descriptors received; "
+-                "rendering not enabled");
++
++            try {
++                importResources(vk,req,fds);
++
++                refuse(fds.values[0],
++                    "ODIN_STAGE2_OK: resources imported; "
++                    "rendering not enabled");
++
++            } catch(const std::exception& e) {
++                std::cerr<<"ODIN_IMPORT_FAILED: "
++                         <<e.what()<<'\n';
++
++                refuse(fds.values[0],e.what());
++            }
+ 
+             break;
+ 

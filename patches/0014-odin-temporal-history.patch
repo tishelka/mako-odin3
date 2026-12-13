@@ -1,0 +1,110 @@
+--- a/mako/odin_host.cpp
++++ b/mako/odin_host.cpp
+@@ -605,7 +605,8 @@
+ 
+     uint64_t value=1;
+     uint64_t batches=0;
+-    uint32_t current=1;
++    uint32_t current=0;
++    bool generating=false;
+ 
+     // Wait for the producer's timeline with a bounded timeout.
+     auto waitTimeline=[&](uint64_t target) {
+@@ -658,12 +659,14 @@
+     auto transferOwnership=[&](VkCommandBuffer cmd,
+                                bool acquire) {
+         std::array<VkImageMemoryBarrier,3> barriers{};
++        uint32_t barrierCount=0;
+ 
+         std::array<VkImage,3> images{
+             a.image,b.image,outputs[0]->image};
+ 
+         for(size_t i=0;i<images.size();++i) {
+-            auto& barrier=barriers[i];
++            if(!generating && i!=current) continue;
++            auto& barrier=barriers[barrierCount++];
+ 
+             barrier.sType=
+                 VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+@@ -697,7 +700,7 @@
+                    :VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+ 
+             0,0,nullptr,0,nullptr,
+-            uint32_t(barriers.size()),barriers.data());
++            barrierCount,barriers.data());
+     };
+ 
+     auto acquire=[&](VkCommandBuffer cmd) {
+@@ -750,38 +753,52 @@
+                 continue;
+             }
+ 
+-            if(request.op!=Schedule || request.count!=1)
++
++            if(request.op!=Schedule || request.count>1)
+                 throw std::runtime_error(
+-                    "Stage 3 supports one-output Schedule only");
+-
+-            float time=request.times[0];
+-
+-            if(!std::isfinite(time) || time<=0 || time>=1)
+-                throw std::runtime_error(
+-                    "Invalid interpolation time");
++                    "Unsupported Schedule request");
++
++            generating=request.count==1;
++
++            if(generating) {
++                float time=request.times[0];
++
++                if(!std::isfinite(time) || time<=0 || time>=1)
++                    throw std::runtime_error(
++                        "Invalid interpolation time");
++            }
+ 
+             waitTimeline(value);
+             submitTimeline(value,false);
+ 
+-            std::array<float,1> times{time};
+-
+-            if(batches==0) {
+-                // CLI uploads both endpoints before its first batch.
+-                // Prime source A before generating from source B.
++            std::span<const float> times{
++                request.times,request.count};
++
++            if(batches==0 && generating) {
++                // Legacy CLI benchmark has both inputs ready.
+                 runtime.run(0,false,{},-1,acquire,{});
+-
+                 runtime.run(1,true,times,-1,{},release);
++                current=1;
+             } else {
+-                runtime.run(current,true,times,-1,
+-                            acquire,release);
++                // Game-style sequence starts in slot A.
++                runtime.run(current,batches!=0,
++                            times,-1,acquire,release);
+             }
+ 
+-            submitTimeline(value+1,true);
+-            waitTimeline(value+1);
+-
+-            value+=2;
++            if(generating) {
++                submitTimeline(value+1,true);
++                waitTimeline(value+1);
++            } else {
++                std::cerr<<"ODIN_HISTORY_OK"
++                         <<" slot="<<current
++                         <<" timeline="<<value
++                         <<'\n';
++            }
++
++            value+=1+request.count;
+             current=1-current;
+             ++batches;
++
+ 
+             if(batches<=3 || batches%500==0)
+                 std::cerr<<"ODIN_BATCH_OK"

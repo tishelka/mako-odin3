@@ -1,0 +1,178 @@
+--- a/engine/mako-cli/src/tools/benchmark.cpp
++++ b/engine/mako-cli/src/tools/benchmark.cpp
+@@ -306,15 +306,8 @@
+                 }
+             }
+ 
+-            images::uploadImage(vk,frame_0,a);
+-            images::uploadImage(vk,frame_1,b);
+-
+-            sync.signal(vk,1);
+-            mako.scheduleFrames(mako_ctx);
+-
+-            if(!sync.wait(vk,2,2000000000ULL))
+-                throw ls::error("Odin readback timeline timeout");
+-
++
++            auto downloadFrame=[&](uint64_t done) {
+             std::vector<uint8_t> sentinel(bytes,0xcd);
+ 
+             const vk::Buffer readback{
+@@ -371,13 +364,155 @@
+             command.end(vk);
+ 
+             command.submit(
+-                vk,{},sync.handle(),2,
++                vk,{},sync.handle(),done,
+                 {},VK_NULL_HANDLE,0,fence.handle());
+ 
+             if(!fence.wait(vk))
+                 throw ls::error("Odin readback fence timeout");
+ 
+-            const auto data=readback.read(vk);
++            return readback.read(vk);
++            };
++
++            if(std::string_view(mode)=="sequence") {
++                const std::array<int,6> colors{0,1,1,0,0,1};
++                const std::array<int,6> expected{-1,2,1,-1,0,2};
++                const std::array<double,3> learned{
++                    97.8087,122.148,146.139};
++
++                uint64_t value=1;
++                uint64_t lastOutput=0;
++                size_t generated=0;
++
++                for(size_t i=0;i<colors.size();++i) {
++                    const auto& image=i%2?frame_1:frame_0;
++                    const auto& input=colors[i]?b:a;
++
++                    const vk::Buffer upload{
++                        vk,input.data(),bytes,
++                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
++
++                    const vk::CommandBuffer cmd{vk};
++                    const vk::Fence fence{vk};
++
++                    cmd.begin(vk);
++
++                    if(i>=2) {
++                        vk::acquireExternalImage(
++                            vk,cmd.handle(),image.handle(),
++                            VK_ACCESS_TRANSFER_WRITE_BIT,
++                            VK_PIPELINE_STAGE_TRANSFER_BIT);
++                    } else {
++                        const auto barrier=images::imageBarrier(
++                            image.handle(),0,
++                            VK_ACCESS_TRANSFER_WRITE_BIT,
++                            VK_IMAGE_LAYOUT_UNDEFINED,
++                            VK_IMAGE_LAYOUT_GENERAL);
++
++                        vk.df().CmdPipelineBarrier(
++                            cmd.handle(),
++                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                            VK_PIPELINE_STAGE_TRANSFER_BIT,
++                            0,0,nullptr,0,nullptr,1,&barrier);
++                    }
++
++                    VkBufferImageCopy region{};
++                    region.imageSubresource={
++                        VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
++                    region.imageExtent={
++                        extent.width,extent.height,1};
++
++                    vk.df().CmdCopyBufferToImage(
++                        cmd.handle(),upload.handle(),
++                        image.handle(),
++                        VK_IMAGE_LAYOUT_GENERAL,1,&region);
++
++                    vk::releaseExternalImage(
++                        vk,cmd.handle(),image.handle(),
++                        VK_ACCESS_TRANSFER_WRITE_BIT,
++                        VK_PIPELINE_STAGE_TRANSFER_BIT);
++
++                    cmd.end(vk);
++
++                    cmd.submit(
++                        vk,{},
++                        lastOutput?sync.handle():VK_NULL_HANDLE,
++                        lastOutput,{},sync.handle(),value,
++                        fence.handle());
++
++                    if(!fence.wait(vk))
++                        throw ls::error("Sequence upload timeout");
++
++                    ++value;
++
++                    if(expected[i]<0) {
++                        mako.scheduleFrameHistory(
++                            mako_ctx,
++                            std::chrono::milliseconds(33));
++
++                        std::cerr<<"ODIN_SEQUENCE_HISTORY"
++                                 <<" step="<<i+1<<'\n';
++                        continue;
++                    }
++
++                    const std::array<float,1> times{0.5f};
++
++                    mako.scheduleFrames(
++                        mako_ctx,times,
++                        std::chrono::milliseconds(33));
++
++                    if(!sync.wait(vk,value,2000000000ULL))
++                        throw ls::error("Sequence output timeout");
++
++                    lastOutput=value++;
++
++                    const auto data=downloadFrame(lastOutput);
++
++                    double maxError=0;
++
++                    for(size_t j=0;j<pixels;++j)
++                        for(int c=0;c<3;++c) {
++                            double target=expected[i]==2
++                                ? learned[c]
++                                : expected[i]==1
++                                    ? colorB[c]:colorA[c];
++
++                            maxError=std::max(maxError,
++                                std::abs(double(data[j*4+c])-target));
++                        }
++
++                    std::cerr<<"ODIN_SEQUENCE_RESULT"
++                             <<" step="<<i+1
++                             <<" RGB="<<int(data[0])
++                             <<","<<int(data[1])
++                             <<","<<int(data[2])
++                             <<" max_error="<<maxError
++                             <<'\n';
++
++                    if(maxError>1.1)
++                        throw ls::error("Sequence pixel mismatch");
++
++                    ++generated;
++                }
++
++                mako.closeContext(mako_ctx);
++
++                std::cerr<<"ODIN_SEQUENCE_OK"
++                         <<" inputs=6 outputs="<<generated
++                         <<'\n';
++
++                return EXIT_SUCCESS;
++            }
++
++            images::uploadImage(vk,frame_0,a);
++            images::uploadImage(vk,frame_1,b);
++
++            sync.signal(vk,1);
++            mako.scheduleFrames(mako_ctx);
++
++            if(!sync.wait(vk,2,2000000000ULL))
++                throw ls::error("Odin readback timeline timeout");
++
++            const auto data=downloadFrame(2);
+ 
+             // Previously validated CPU reference for MAKO FG 1.24.
+             const std::array<double,3> learned{
