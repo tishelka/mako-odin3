@@ -1,0 +1,25 @@
+--- a/mako/runtime.cpp
++++ b/mako/runtime.cpp
+@@ -322,8 +322,20 @@
+     r.flowSize[0] = r.flowSize[1] = {r.gw, r.gh};
+     for (uint32_t level = 2; level < Levels; ++level)
+         r.flowSize[level] = {std::max(1u, (r.flowSize[level - 1][0] + 1) / 2), std::max(1u, (r.flowSize[level - 1][1] + 1) / 2)};
+-    r.lumaSize[0] = {4 * r.gw, 4 * r.gh};
+-    for (uint32_t level = 1; level < Levels; ++level) r.lumaSize[level] = {2 * r.flowSize[level][0], 2 * r.flowSize[level][1]};
++    // ODIN_LUMA_FLOOR
++    // Decouple analysis resolution from motion-grid density.
++    // Preserve at least the luma resolution of flow scale 0.5.
++    uint32_t lw = std::max(r.gw, (width + 15u) / 16u);
++    uint32_t lh = std::max(r.gh, (height + 15u) / 16u);
++
++    r.lumaSize[0] = {4 * lw, 4 * lh};
++    r.lumaSize[1] = {2 * lw, 2 * lh};
++
++    for (uint32_t level = 2; level < Levels; ++level) {
++        lw = std::max(1u, (lw + 1u) / 2u);
++        lh = std::max(1u, (lh + 1u) / 2u);
++        r.lumaSize[level] = {2 * lw, 2 * lh};
++    }
+     const double footprint = std::max(double(width) / r.lumaSize[r.first][0], double(height) / r.lumaSize[r.first][1]);
+     r.lumaTaps = std::clamp(int32_t(std::ceil(footprint / 2)), 1, 4);
+     VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(physical, &props);

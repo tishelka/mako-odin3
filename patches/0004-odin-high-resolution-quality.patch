@@ -1,0 +1,48 @@
+--- a/mako/tests/gpu_test.cpp
++++ b/mako/tests/gpu_test.cpp
+@@ -228,12 +228,43 @@
+             return 0;
+         }
+ 
+-        constexpr uint32_t w=97,h=65;constexpr size_t bytes=w*h*4;
++        
++        auto envInt=[](const char* name,uint32_t fallback) {
++            const char* value=std::getenv(name);
++            return value ? uint32_t(std::stoul(value)) : fallback;
++        };
++
++        const uint32_t w=envInt("ODIN_TEST_WIDTH",97);
++        const uint32_t h=envInt("ODIN_TEST_HEIGHT",65);
++
++        require(w>=97 && w<=1920 &&
++                h>=65 && h<=1080,
++                "Invalid test geometry");
++
++        const size_t bytes=size_t(w)*h*4;
++
+         TestImage a(gpu,w,h),b(gpu,w,h);std::array<std::unique_ptr<TestImage>,3> out;
+         for(auto& image:out)image=std::make_unique<TestImage>(gpu,w,h);
+         Staging staging(gpu,bytes*5);
+         std::array<Frame,3> frames{out[0]->frame(),out[1]->frame(),out[2]->frame()};
+-        Options options;options.flow=1;options.half=half;
++        
++        Options options;
++        options.flow=1;
++        options.half=half;
++
++        if(const char* value=std::getenv("ODIN_TEST_FLOW"))
++            options.flow=std::stof(value);
++
++        if(const char* value=std::getenv("ODIN_TEST_PERFORMANCE"))
++            options.performance=std::string(value)=="1";
++
++        std::cout<<"ODIN_QUALITY"
++                 <<" resolution="<<w<<"x"<<h
++                 <<" flow="<<options.flow
++                 <<" performance="<<options.performance
++                 <<" precision="<<(half?"FP16":"FP32")
++                 <<'\n';
++
+         Runtime runtime(gpu.physical,gpu.device,gpu.queue,gpu.family,model,w,h,{a.frame(),b.frame()},frames,options);
+         require(runtime.halfPrecision()==half,
+                 "Unexpected precision fallback");

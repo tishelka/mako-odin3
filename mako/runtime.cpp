@@ -11,6 +11,8 @@
 #include "smooth16_spirv.hpp"
 #include "mask16_spirv.hpp"
 #include <algorithm>
+#include <cstdlib>
+#include <iostream>
 #include <chrono>
 #include <cmath>
 #include <string>
@@ -320,8 +322,20 @@ Runtime::Runtime(VkPhysicalDevice physical, VkDevice device, VkQueue queue, uint
     r.flowSize[0] = r.flowSize[1] = {r.gw, r.gh};
     for (uint32_t level = 2; level < Levels; ++level)
         r.flowSize[level] = {std::max(1u, (r.flowSize[level - 1][0] + 1) / 2), std::max(1u, (r.flowSize[level - 1][1] + 1) / 2)};
-    r.lumaSize[0] = {4 * r.gw, 4 * r.gh};
-    for (uint32_t level = 1; level < Levels; ++level) r.lumaSize[level] = {2 * r.flowSize[level][0], 2 * r.flowSize[level][1]};
+    // ODIN_LUMA_FLOOR
+    // Decouple analysis resolution from motion-grid density.
+    // Preserve at least the luma resolution of flow scale 0.5.
+    uint32_t lw = std::max(r.gw, (width + 15u) / 16u);
+    uint32_t lh = std::max(r.gh, (height + 15u) / 16u);
+
+    r.lumaSize[0] = {4 * lw, 4 * lh};
+    r.lumaSize[1] = {2 * lw, 2 * lh};
+
+    for (uint32_t level = 2; level < Levels; ++level) {
+        lw = std::max(1u, (lw + 1u) / 2u);
+        lh = std::max(1u, (lh + 1u) / 2u);
+        r.lumaSize[level] = {2 * lw, 2 * lh};
+    }
     const double footprint = std::max(double(width) / r.lumaSize[r.first][0], double(height) / r.lumaSize[r.first][1]);
     r.lumaTaps = std::clamp(int32_t(std::ceil(footprint / 2)), 1, 4);
     VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(physical, &props);
@@ -482,6 +496,25 @@ Completion Runtime::run(uint32_t current, bool hasPrevious, std::span<const floa
         // The next output overwrites the guidance only after this one has read it.
         r.sync(slot.cmd);
     }
+
+    const bool odinTrace =
+        std::getenv("ODIN_TRACE_GUIDE") != nullptr &&
+        !times.empty() && !r.async;
+
+    if (odinTrace) {
+        VkMemoryBarrier barrier{
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+
+        barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+
+        vkCmdPipelineBarrier(
+            slot.cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT,
+            0,1,&barrier,0,nullptr,0,nullptr);
+    }
+
     if (after) after(slot.cmd);
     check(vkEndCommandBuffer(slot.cmd), "MAKO end commands");
     check(vkResetFences(r.device, 1, &slot.fence), "MAKO reset fence");
@@ -502,6 +535,72 @@ Completion Runtime::run(uint32_t current, bool hasPrevious, std::span<const floa
     if (status == VK_TIMEOUT) throw std::runtime_error("MAKO: batch timed out; context must be destroyed");
     slot.pending = false;
     check(status, "MAKO completion");
+
+    if (odinTrace) {
+        void* mapped=nullptr;
+
+        check(vkMapMemory(
+            r.device,r.guide->memory,
+            0,r.guide->size,0,&mapped),
+            "ODIN guide map");
+
+        const float* g=static_cast<const float*>(mapped);
+        const size_t n=size_t(r.gw)*r.gh;
+
+        double sx=0,sy=0,se=0;
+        size_t count=0,correct=0,invalid=0;
+
+        float minx=1e9f,maxx=-1e9f;
+        float miny=1e9f,maxy=-1e9f;
+
+        for(size_t i=0;i<n;++i) {
+            float dx=(g[2*n+i]-g[i])
+                *float(r.width)/float(r.gw);
+
+            float dy=(g[3*n+i]-g[n+i])
+                *float(r.height)/float(r.gh);
+
+            if(!std::isfinite(dx) ||
+               !std::isfinite(dy)) {
+                ++invalid;
+                continue;
+            }
+
+            sx+=dx;
+            sy+=dy;
+            se+=(dx-8)*(dx-8)+dy*dy;
+
+            minx=std::min(minx,dx);
+            maxx=std::max(maxx,dx);
+            miny=std::min(miny,dy);
+            maxy=std::max(maxy,dy);
+
+            if(std::abs(dx-8)<=1 &&
+               std::abs(dy)<=1)
+                ++correct;
+
+            ++count;
+        }
+
+        if(count) {
+            std::cerr<<"ODIN_GUIDE"
+                <<" grid="<<r.gw<<"x"<<r.gh
+                <<" time="<<times.back()
+                <<" dx_mean="<<sx/count
+                <<" dy_mean="<<sy/count
+                <<" dx_min="<<minx
+                <<" dx_max="<<maxx
+                <<" dy_min="<<miny
+                <<" dy_max="<<maxy
+                <<" rmse="<<std::sqrt(se/count)
+                <<" correct_pct="<<100.0*correct/count
+                <<" invalid="<<invalid
+                <<'\n';
+        }
+
+        vkUnmapMemory(r.device,r.guide->memory);
+    }
+
     return {};
 }
 } // namespace Bloodframe::Mako
